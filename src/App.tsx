@@ -967,7 +967,7 @@ export default function App() {
               Math.abs(dx - prevSent.dx) > 0.1 ||
               Math.abs(dy - prevSent.dy) > 0.1 ||
               fire !== prevSent.fire;
-            if (inputChanged || dash || inputSendAccumRef.current >= 0.075) {
+            if (inputChanged || dash || inputSendAccumRef.current >= 0.066) {
               inputSendAccumRef.current = 0;
               lastSentInputRef.current = { dx, dy, fire };
               netRef.current.sendInput({

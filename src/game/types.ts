@@ -320,6 +320,8 @@ export interface GameSnapshot {
     id: string;
     x: number;
     y: number;
+    vx: number;
+    vy: number;
     bodyAngle: number;
     turretAngle: number;
     hp: number;

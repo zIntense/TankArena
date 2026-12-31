@@ -25,8 +25,9 @@ const MQTT_BROKERS: string[] = [
 const TOPIC_PREFIX = 'tank-arena-ws-v1';
 const PEER_TIMEOUT_MS = 12000;
 const HEARTBEAT_MS = 2500;
-const PING_INTERVAL_MS = 4500;
+const PING_INTERVAL_MS = 4000;
 const MAX_DEDUPE_IDS = 512;
+const FAST_EVENT_TYPES = new Set<GameEvent['type']>(['shot', 'block_hit', 'dash', 'zone_tick']);
 
 // Readable room codes without ambiguous chars (O, 0, I, 1)
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -65,6 +66,7 @@ interface WireEnvelope {
   to?: string;
   id?: number;
   sq?: number;
+  b?: number; // client-reported fastest broker index
   d?: unknown;
 }
 
@@ -73,7 +75,8 @@ type PackedTank = [
   string, number, number, number, number,
   number, number, number, number, number,
   number, number, number, number, number,
-  number, number, number, number, number, number
+  number, number, number, number, number, number,
+  number, number // vx, vy for smooth client-side velocity extrapolation
 ];
 type PackedBullet = [number, string, number, number, number, number, number, number, string];
 type PackedPowerUp = [number, PowerUpType, number, number];
@@ -96,6 +99,7 @@ function packSnapshot(s: GameSnapshot): PackedSnapshot {
       t.hp, t.maxHp, t.alive, t.recoil, t.dashTime,
       t.rapid, t.heavy, t.speed, t.triple, t.giant,
       t.shieldHp, t.shieldTime, t.dashCharges, t.kills, t.stars, t.score,
+      Math.round(t.vx), Math.round(t.vy),
     ]),
     s.bullets.map((b) => [
       b.id, b.ownerId, b.x, b.y, b.vx, b.vy, b.r, b.heavy, b.c,
@@ -116,6 +120,7 @@ function unpackSnapshot(p: PackedSnapshot): GameSnapshot {
       hp: t[5], maxHp: t[6], alive: t[7], recoil: t[8], dashTime: t[9],
       rapid: t[10], heavy: t[11], speed: t[12], triple: t[13], giant: t[14],
       shieldHp: t[15], shieldTime: t[16], dashCharges: t[17], kills: t[18], stars: t[19], score: t[20],
+      vx: t[21] ?? 0, vy: t[22] ?? 0,
     })),
     bullets: p[4].map((b) => ({
       id: b[0], ownerId: b[1], x: b[2], y: b[3], vx: b[4], vy: b[5], r: b[6], heavy: b[7], c: b[8],
@@ -155,7 +160,10 @@ export class TankNet {
   private callbacks: NetCallbacks = {};
   private peersLastSeen = new Map<string, number>();
   private peerBrokers = new Map<string, Set<number>>();
+  private peerPreferredBroker = new Map<string, number>();
+  private peerLastBroker = new Map<string, number>();
   private brokerRttMs = new Map<number, number>();
+  private preferredBrokerIdx: number | null = null;
   private lastLoggedBestIdx = -1;
   private lastInputSeq = new Map<string, number>();
   private lastStateSeq = -1;
@@ -205,7 +213,10 @@ export class TankNet {
     this.lastLoggedBestIdx = -1;
     this.peersLastSeen.clear();
     this.peerBrokers.clear();
+    this.peerPreferredBroker.clear();
+    this.peerLastBroker.clear();
     this.brokerRttMs.clear();
+    this.preferredBrokerIdx = null;
     this.lastInputSeq.clear();
     this.seenMsgIds.clear();
     this.seenMsgQueue = [];
@@ -243,6 +254,8 @@ export class TankNet {
         if (now - ts > PEER_TIMEOUT_MS) {
           this.peersLastSeen.delete(peerId);
           this.peerBrokers.delete(peerId);
+          this.peerPreferredBroker.delete(peerId);
+          this.peerLastBroker.delete(peerId);
           this.lastInputSeq.delete(peerId);
           console.info(`[TankNet] Peer timed out: ${peerId}`);
           this.callbacks.onPeerLeave?.(peerId);
@@ -274,8 +287,9 @@ export class TankNet {
   private sendPing(brokerIdx: number): void {
     const client = this.clients[brokerIdx];
     if (!client?.isOpen()) return;
-    const payload = JSON.stringify({ t: 'ping', f: this.selfId, d: performance.now() } satisfies WireEnvelope);
-    client.publish(this.topicToHost, payload, true);
+    const msg: WireEnvelope = { t: 'ping', f: this.selfId, d: performance.now() };
+    if (this.preferredBrokerIdx !== null) msg.b = this.preferredBrokerIdx;
+    client.publish(this.topicToHost, JSON.stringify(msg), true);
   }
 
   private handleRawMessage(raw: string, brokerIdx: number): void {
@@ -308,6 +322,14 @@ export class TankNet {
       this.peerBrokers.set(peerId, bSet);
     }
     bSet.add(brokerIdx);
+    this.peerLastBroker.set(peerId, brokerIdx);
+    if (this.isHost && typeof env.b === 'number' && env.b >= 0 && env.b < MQTT_BROKERS.length) {
+      const prevPref = this.peerPreferredBroker.get(peerId);
+      if (prevPref !== env.b) {
+        this.peerPreferredBroker.set(peerId, env.b);
+        console.info(`[TankNet] Synced with peer's fastest broker: ${MQTT_BROKERS[env.b]}`);
+      }
+    }
 
     if (env.t === 'ping' && this.isHost && typeof env.d === 'number') {
       const payload = JSON.stringify({
@@ -326,9 +348,14 @@ export class TankNet {
       const smoothed = prev === undefined ? rtt : Math.round(prev * 0.6 + rtt * 0.4);
       this.brokerRttMs.set(brokerIdx, smoothed);
       const best = this.pickBestOpenBroker(bSet);
-      if (best !== null && best !== this.lastLoggedBestIdx) {
-        this.lastLoggedBestIdx = best;
-        console.info(`[TankNet] Fastest broker: ${MQTT_BROKERS[best]} (~${this.brokerRttMs.get(best) ?? rtt} ms RTT)`);
+      if (best !== null) {
+        this.preferredBrokerIdx = best;
+        if (best !== this.lastLoggedBestIdx) {
+          this.lastLoggedBestIdx = best;
+          console.info(`[TankNet] Fastest broker: ${MQTT_BROKERS[best]} (~${this.brokerRttMs.get(best) ?? rtt} ms RTT)`);
+          // Immediately inform the host so state snapshots switch to this exact broker too
+          this.sendHeartbeat(best);
+        }
       }
       return;
     }
@@ -336,6 +363,8 @@ export class TankNet {
     if (env.t === 'bye') {
       if (this.peersLastSeen.delete(peerId)) {
         this.peerBrokers.delete(peerId);
+        this.peerPreferredBroker.delete(peerId);
+        this.peerLastBroker.delete(peerId);
         this.lastInputSeq.delete(peerId);
         console.info(`[TankNet] Peer left: ${peerId}`);
         this.callbacks.onPeerLeave?.(peerId);
@@ -401,6 +430,20 @@ export class TankNet {
     }
   }
 
+  private pickBrokerForPeer(peerId: string, brokers: Set<number>): number | null {
+    if (this.isHost) {
+      const pref = this.peerPreferredBroker.get(peerId);
+      if (pref !== undefined && brokers.has(pref) && this.clients[pref]?.isOpen()) {
+        return pref;
+      }
+      const last = this.peerLastBroker.get(peerId);
+      if (last !== undefined && brokers.has(last) && this.clients[last]?.isOpen()) {
+        return last;
+      }
+    }
+    return this.pickBestOpenBroker(brokers);
+  }
+
   private pickBestOpenBroker(brokers: Set<number>): number | null {
     let bestIdx: number | null = null;
     let bestRtt = Infinity;
@@ -417,7 +460,11 @@ export class TankNet {
 
   private sendHeartbeat(specificBrokerIdx?: number): void {
     const topic = this.isHost ? this.topicToAll : this.topicToHost;
-    const payload = JSON.stringify({ t: 'hb', f: this.selfId } satisfies WireEnvelope);
+    const msg: WireEnvelope = { t: 'hb', f: this.selfId };
+    if (!this.isHost && this.preferredBrokerIdx !== null) {
+      msg.b = this.preferredBrokerIdx;
+    }
+    const payload = JSON.stringify(msg);
     if (specificBrokerIdx !== undefined) {
       this.clients[specificBrokerIdx]?.publish(topic, payload, true);
       return;
@@ -439,18 +486,21 @@ export class TankNet {
   private publishHighFreq(topic: string, env: Omit<WireEnvelope, 'sq'>): void {
     if (this.destroyed) return;
     const msg: WireEnvelope = { ...env, sq: this.highFreqSeq++ };
+    if (!this.isHost && env.t === 'input' && this.preferredBrokerIdx !== null) {
+      msg.b = this.preferredBrokerIdx;
+    }
     const payload = JSON.stringify(msg);
 
     const targets = new Set<number>();
     if (env.to) {
       const bSet = this.peerBrokers.get(env.to);
       if (bSet) {
-        const best = this.pickBestOpenBroker(bSet);
+        const best = this.pickBrokerForPeer(env.to, bSet);
         if (best !== null) targets.add(best);
       }
     } else {
-      for (const bSet of this.peerBrokers.values()) {
-        const best = this.pickBestOpenBroker(bSet);
+      for (const [peerId, bSet] of this.peerBrokers.entries()) {
+        const best = this.pickBrokerForPeer(peerId, bSet);
         if (best !== null) targets.add(best);
       }
     }
@@ -487,7 +537,11 @@ export class TankNet {
     this.publishHighFreq(this.topicToAll, { t: 'state', f: this.selfId, to: target, d: packSnapshot(data) });
   }
   public sendEvent(data: GameEvent, target?: string): void {
-    this.publishReliable(this.topicToAll, { t: 'event', f: this.selfId, to: target, d: data });
+    if (FAST_EVENT_TYPES.has(data.type)) {
+      this.publishHighFreq(this.topicToAll, { t: 'event', f: this.selfId, to: target, d: data });
+    } else {
+      this.publishReliable(this.topicToAll, { t: 'event', f: this.selfId, to: target, d: data });
+    }
   }
   public sendReject(data: NetReject, target: string): void {
     this.publishReliable(this.topicToAll, { t: 'reject', f: this.selfId, to: target, d: data });
@@ -527,7 +581,10 @@ export class TankNet {
     this.clients = [];
     this.peersLastSeen.clear();
     this.peerBrokers.clear();
+    this.peerPreferredBroker.clear();
+    this.peerLastBroker.clear();
     this.brokerRttMs.clear();
+    this.preferredBrokerIdx = null;
     this.lastInputSeq.clear();
     for (const c of oldClients) {
       c.close();

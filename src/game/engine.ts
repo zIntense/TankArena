@@ -213,11 +213,14 @@ export class GameEngine {
   private trailAccum = new Map<string, number>();
   private treadAccum = new Map<string, number>();
 
-  // Client-side interpolation targets
+  // Client-side interpolation & dead-reckoning targets
   private interpTargets = new Map<
     string,
-    { x: number; y: number; bodyAngle: number; turretAngle: number }
+    { x: number; y: number; vx: number; vy: number; bodyAngle: number; turretAngle: number; updatedAt: number }
   >();
+  // Short-lived local predicted bullets (negative IDs) for zero-delay shooting on clients
+  private localPredictedBullets: Array<BulletState & { age: number }> = [];
+  private nextPredictedBulletId = -1;
 
   private callbacks: EngineCallbacks;
 
@@ -262,6 +265,8 @@ export class GameEngine {
     this.trailAccum.clear();
     this.treadAccum.clear();
     this.interpTargets.clear();
+    this.localPredictedBullets = [];
+    this.nextPredictedBulletId = -1;
     this.eliminationOrder = [];
 
     this.elapsed = 0;
@@ -783,29 +788,70 @@ export class GameEngine {
           tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 16));
         }
 
-        // Instant local shot feedback (recoil, camera shake, shot sound) without waiting for host round-trip
+        // Instant local shot feedback (recoil, camera shake, sound, muzzle flash, predicted bullet)
         if (tank.fireCooldown > 0) tank.fireCooldown = Math.max(0, tank.fireCooldown - dt);
         if (!this.winnerPhase && this.countdown <= 0 && localInput.fire && tank.fireCooldown <= 0) {
           const pu = tank.powerUps;
+          const heavy = pu.heavy > 0;
+          const rapid = pu.rapid > 0;
+          const triple = pu.triple > 0;
           let cdMult = 1.0;
-          if (pu.rapid > 0) cdMult *= 0.65;
-          if (pu.triple > 0) cdMult *= 1.45;
-          if (pu.heavy > 0) cdMult *= 1.3;
+          if (rapid) cdMult *= 0.65;
+          if (triple) cdMult *= 1.45;
+          if (heavy) cdMult *= 1.3;
           tank.fireCooldown = BASE_FIRE_COOLDOWN * cdMult;
-          tank.recoil = pu.heavy > 0 ? 8.5 : pu.triple > 0 ? 7 : 5.5;
-          this.cameraShake = Math.max(this.cameraShake, pu.heavy > 0 ? 4.2 : 2.2);
-          if (!this.ambientDemo) sound.playShot(pu.heavy > 0);
+          tank.recoil = heavy ? 8.5 : triple ? 7 : 5.5;
+          this.cameraShake = Math.max(this.cameraShake, heavy ? 4.2 : 2.2);
+          if (!this.ambientDemo) sound.playShot(heavy);
+
+          const tankRadius = this.getTankRadius(tank);
+          const baseAngles = triple
+            ? [tank.turretAngle - 0.19, tank.turretAngle, tank.turretAngle + 0.19]
+            : [tank.turretAngle];
+          const col = getColor(tank.loadout.color);
+          for (const ang of baseAngles) {
+            const speed = heavy ? HEAVY_BULLET_SPEED * 0.96 : rapid ? BULLET_SPEED * 0.95 : BULLET_SPEED;
+            const muzzleX = tank.x + Math.cos(ang) * (tankRadius + 11);
+            const muzzleY = tank.y + Math.sin(ang) * (tankRadius + 11);
+            const predBullet: BulletState & { age: number } = {
+              id: this.nextPredictedBulletId--,
+              ownerId: tank.id,
+              x: muzzleX,
+              y: muzzleY,
+              vx: Math.cos(ang) * speed,
+              vy: Math.sin(ang) * speed,
+              radius: heavy ? 7 : 4.8,
+              damage: heavy ? 2 : 1,
+              heavy,
+              life: 0.34,
+              color: heavy ? '#f97316' : triple ? '#c084fc' : rapid ? '#f59e0b' : col.accent,
+              age: 0,
+            };
+            this.localPredictedBullets.push(predBullet);
+            this.bullets.push(predBullet);
+          }
+
+          if (!this.lowResources) {
+            const fxX = tank.x + Math.cos(tank.turretAngle) * (tankRadius + 11);
+            const fxY = tank.y + Math.sin(tank.turretAngle) * (tankRadius + 11);
+            this.spawnMuzzleFlash(fxX, fxY, tank.turretAngle, heavy);
+          }
         }
       } else if (target) {
-        const dist = Math.hypot(target.x - tank.x, target.y - tank.y);
-        if (dist > 140) {
-          tank.x = target.x;
-          tank.y = target.y;
+        // Velocity dead-reckoning keeps rival tanks gliding smoothly at 60fps between network snapshots
+        const ageSec = Math.min(0.22, Math.max(0, (performance.now() - target.updatedAt) / 1000));
+        const predX = clamp(target.x + target.vx * ageSec, TANK_RADIUS, this.worldWidth - TANK_RADIUS);
+        const predY = clamp(target.y + target.vy * ageSec, TANK_RADIUS, this.worldHeight - TANK_RADIUS);
+        const dist = Math.hypot(predX - tank.x, predY - tank.y);
+        if (dist > 170) {
+          tank.x = predX;
+          tank.y = predY;
         } else {
           const prevX = tank.x;
           const prevY = tank.y;
-          tank.x += (target.x - tank.x) * Math.min(1, dt * 20);
-          tank.y += (target.y - tank.y) * Math.min(1, dt * 20);
+          const blend = Math.min(1, dt * 18);
+          tank.x += (predX - tank.x) * blend;
+          tank.y += (predY - tank.y) * blend;
           const moved = Math.hypot(tank.x - prevX, tank.y - prevY);
           tank.treadOffset += moved * 0.45;
           if (moved > 0.35 && !this.lowResources) {
@@ -813,16 +859,29 @@ export class GameEngine {
           }
         }
         tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 16));
-        tank.turretAngle = lerpAngle(tank.turretAngle, target.turretAngle, Math.min(1, dt * 22));
+        tank.turretAngle = lerpAngle(tank.turretAngle, target.turretAngle, Math.min(1, dt * 24));
       }
 
       if (tank.dashTime > 0) tank.dashTime = Math.max(0, tank.dashTime - dt);
     }
 
-    // Extrapolate bullets smoothly between host snapshots
-    for (const b of this.bullets) {
+    // Extrapolate real bullets and expire/clip local predicted bullets smoothly
+    for (let i = this.bullets.length - 1; i >= 0; i--) {
+      const b = this.bullets[i];
       b.x += b.vx * dt;
       b.y += b.vy * dt;
+      if (b.id < 0) {
+        const pb = b as BulletState & { age: number };
+        pb.age += realDt;
+        const outOfBounds =
+          pb.x < 0 || pb.x > this.worldWidth || pb.y < 0 || pb.y > this.worldHeight;
+        const hitWall = outOfBounds || this.bulletHitsActiveBlock(pb.x, pb.y, pb.radius);
+        if (pb.age > 0.34 || hitWall) {
+          this.bullets.splice(i, 1);
+          const pIdx = this.localPredictedBullets.indexOf(pb);
+          if (pIdx !== -1) this.localPredictedBullets.splice(pIdx, 1);
+        }
+      }
     }
     if (!this.star.active && this.star.respawnTimer > 0) {
       this.star.respawnTimer = Math.max(0, this.star.respawnTimer - dt);
@@ -1386,52 +1445,19 @@ export class GameEngine {
   public applyEventVisuals(ev: GameEvent): void {
     switch (ev.type) {
       case 'shot': {
+        const isMe = ev.ownerId === this.selfId;
         if (!this.ambientDemo) {
-          const isMe = ev.ownerId === this.selfId;
           // On clients, local shot sound already played immediately during prediction
           if ((isMe && this.isHost) || (!isMe && this.isCloseToCamera(ev.x, ev.y, 680))) {
             sound.playShot(ev.heavy);
           }
         }
-        if (ev.ownerId === this.selfId && this.isHost) {
+        if (isMe && this.isHost) {
           this.cameraShake = Math.max(this.cameraShake, ev.heavy ? 4.5 : 2.5);
         }
-        if (!this.lowResources) {
-          const muzzleCount = ev.heavy ? 9 : 5;
-          for (let i = 0; i < muzzleCount; i++) {
-            const spread = (Math.random() - 0.5) * 0.7;
-            const spd = 80 + Math.random() * 190;
-            this.pushParticle({
-              x: ev.x,
-              y: ev.y,
-              vx: Math.cos(ev.angle + spread) * spd,
-              vy: Math.sin(ev.angle + spread) * spd,
-              size: ev.heavy ? 5.5 + Math.random() * 4 : 3.5 + Math.random() * 3,
-              color: i % 2 === 0 ? '#fde68a' : '#f97316',
-              alpha: 1,
-              life: 0.14 + Math.random() * 0.09,
-              maxLife: 0.22,
-              kind: 'spark',
-              rotation: 0,
-              vRot: 0,
-              drag: 0.88,
-            });
-          }
-          this.pushParticle({
-            x: ev.x,
-            y: ev.y,
-            vx: Math.cos(ev.angle) * 40,
-            vy: Math.sin(ev.angle) * 40,
-            size: ev.heavy ? 12 : 8,
-            color: '#9ca3af',
-            alpha: 0.45,
-            life: 0.32,
-            maxLife: 0.32,
-            kind: 'smoke',
-            rotation: Math.random() * Math.PI * 2,
-            vRot: 1.5,
-            drag: 0.92,
-          });
+        // On clients, local muzzle flash already spawned immediately during shot prediction
+        if (!this.lowResources && (!isMe || this.isHost)) {
+          this.spawnMuzzleFlash(ev.x, ev.y, ev.angle, ev.heavy);
         }
         break;
       }
@@ -2023,6 +2049,7 @@ export class GameEngine {
     this.elapsed = snap.elapsed;
     this.countdown = snap.countdown;
 
+    const nowMs = performance.now();
     const aliveIds = new Set<string>();
     for (const s of snap.tanks) {
       aliveIds.add(s.id);
@@ -2031,8 +2058,11 @@ export class GameEngine {
       this.interpTargets.set(s.id, {
         x: s.x,
         y: s.y,
+        vx: s.vx ?? 0,
+        vy: s.vy ?? 0,
         bodyAngle: s.bodyAngle,
         turretAngle: s.turretAngle,
+        updatedAt: nowMs,
       });
       t.hp = s.hp;
       t.maxHp = s.maxHp;
@@ -2052,7 +2082,7 @@ export class GameEngine {
       t.score = s.score;
     }
 
-    this.bullets = snap.bullets.map((b) => ({
+    const realBullets: BulletState[] = snap.bullets.map((b) => ({
       id: b.id,
       ownerId: b.ownerId,
       x: b.x,
@@ -2065,6 +2095,39 @@ export class GameEngine {
       life: 1,
       color: b.c,
     }));
+
+    // Drop any local predicted bullet once the authoritative host bullet shows up (avoids double bullets)
+    if (this.localPredictedBullets.length > 0) {
+      const myRealBullets = realBullets.filter((b) => b.ownerId === this.selfId);
+      const consumedReal = new Set<number>();
+      this.localPredictedBullets = this.localPredictedBullets.filter((pb) => {
+        if (pb.age > 0.34) return false;
+        const pMag = Math.hypot(pb.vx, pb.vy) || 1;
+        let bestIdx = -1;
+        let bestDist = 190;
+        for (let i = 0; i < myRealBullets.length; i++) {
+          if (consumedReal.has(i)) continue;
+          const rb = myRealBullets[i];
+          const rMag = Math.hypot(rb.vx, rb.vy) || 1;
+          const dot = (pb.vx * rb.vx + pb.vy * rb.vy) / (pMag * rMag);
+          const d = Math.hypot(pb.x - rb.x, pb.y - rb.y);
+          if (dot > 0.95 && d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx !== -1) {
+          consumedReal.add(bestIdx);
+          return false;
+        }
+        return true;
+      });
+    }
+
+    this.bullets =
+      this.localPredictedBullets.length > 0
+        ? [...realBullets, ...this.localPredictedBullets]
+        : realBullets;
 
     this.powerUps = snap.powerUps.map((p) => ({
       id: p.id,
@@ -2085,10 +2148,56 @@ export class GameEngine {
     }
   }
 
+  private bulletHitsActiveBlock(x: number, y: number, r: number): boolean {
+    for (const blk of this.blocks) {
+      if (blk.destroyed) continue;
+      if (circleIntersectsRect(x, y, r, blk.x, blk.y, blk.w, blk.h)) return true;
+    }
+    return false;
+  }
+
+  private spawnMuzzleFlash(x: number, y: number, angle: number, heavy: boolean): void {
+    const muzzleCount = heavy ? 9 : 5;
+    for (let i = 0; i < muzzleCount; i++) {
+      const spread = (Math.random() - 0.5) * 0.7;
+      const spd = 80 + Math.random() * 190;
+      this.pushParticle({
+        x,
+        y,
+        vx: Math.cos(angle + spread) * spd,
+        vy: Math.sin(angle + spread) * spd,
+        size: heavy ? 5.5 + Math.random() * 4 : 3.5 + Math.random() * 3,
+        color: i % 2 === 0 ? '#fde68a' : '#f97316',
+        alpha: 1,
+        life: 0.14 + Math.random() * 0.09,
+        maxLife: 0.22,
+        kind: 'spark',
+        rotation: 0,
+        vRot: 0,
+        drag: 0.88,
+      });
+    }
+    this.pushParticle({
+      x,
+      y,
+      vx: Math.cos(angle) * 40,
+      vy: Math.sin(angle) * 40,
+      size: heavy ? 12 : 8,
+      color: '#9ca3af',
+      alpha: 0.45,
+      life: 0.32,
+      maxLife: 0.32,
+      kind: 'smoke',
+      rotation: Math.random() * Math.PI * 2,
+      vRot: 1.5,
+      drag: 0.92,
+    });
+  }
+
   private broadcastSnapshot(dt: number): void {
     if (this.ambientDemo) return;
     this.snapshotAccum += dt;
-    if (this.snapshotAccum < 0.083) return; // 12 Hz compact sync to avoid public broker queueing/lag
+    if (this.snapshotAccum < 0.066) return; // 15 Hz compact sync over single agreed fastest broker
     this.snapshotAccum = 0;
     this.tick += 1;
 
@@ -2100,6 +2209,8 @@ export class GameEngine {
         id: t.id,
         x: Math.round(t.x * 10) / 10,
         y: Math.round(t.y * 10) / 10,
+        vx: Math.round(t.vx),
+        vy: Math.round(t.vy),
         bodyAngle: Math.round(t.bodyAngle * 100) / 100,
         turretAngle: Math.round(t.turretAngle * 100) / 100,
         hp: t.hp,

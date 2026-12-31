@@ -120,7 +120,7 @@ export class MqttWsClient {
 
   public publish(topic: string, payload: string, dropIfCongested = false): boolean {
     if (!this.isOpen() || !this.ws) return false;
-    if (dropIfCongested && this.ws.bufferedAmount > 4096) return false;
+    if (dropIfCongested && this.ws.bufferedAmount > 6144) return false;
     try {
       this.ws.send(encodePublish(topic, payload));
       return true;
