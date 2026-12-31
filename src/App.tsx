@@ -128,6 +128,17 @@ export default function App() {
   const mapSeedRef = useRef<number>(mapSeed);
   const roomCodeRef = useRef('');
   const profileRef = useRef<PlayerProfile>(profile);
+  const joinMonitorRef = useRef<number | null>(null);
+  const clientSyncedRef = useRef(false);
+  const joinStartedAtRef = useRef(0);
+  const lastJoinCodeRef = useRef('');
+
+  const stopJoinMonitor = useCallback(() => {
+    if (joinMonitorRef.current !== null) {
+      window.clearInterval(joinMonitorRef.current);
+      joinMonitorRef.current = null;
+    }
+  }, []);
 
   screenRef.current = screen;
   isHostRef.current = isHost;
@@ -216,9 +227,10 @@ export default function App() {
 
   useEffect(() => {
     return () => {
+      stopJoinMonitor();
       void netRef.current.leave();
     };
-  }, []);
+  }, [stopJoinMonitor]);
 
   // Handle match end (runs on both host and clients when match_end event arrives)
   const handleMatchEnd = useCallback(
@@ -401,7 +413,22 @@ export default function App() {
       onHello: (data, peerId) => {
         if (screenRef.current === 'playing') return;
         setPlayers((prev) => {
-          if (prev.some((p) => p.id === peerId)) return prev;
+          const existing = prev.find((p) => p.id === peerId);
+          if (existing) {
+            // Always echo lobby back on duplicate hello so a dropped first packet never stalls a mobile joiner
+            netRef.current.sendLobby(
+              {
+                roomCode: roomCodeRef.current,
+                hostId: selfIdRef.current,
+                players: prev,
+                settings: settingsRef.current,
+                mapSeed: mapSeedRef.current,
+                phase: 'lobby',
+              },
+              peerId
+            );
+            return prev;
+          }
           if (prev.length >= MAX_PLAYERS) {
             netRef.current.sendReject(
               { reason: 'room_full', message: `Room is full (${MAX_PLAYERS}/${MAX_PLAYERS} players).` },
@@ -475,29 +502,77 @@ export default function App() {
     sound.playClick();
     const code = normalizeRoomCode(rawCode);
     if (code.length < 3) return;
+    stopJoinMonitor();
+    lastJoinCodeRef.current = code;
+    clientSyncedRef.current = false;
+    joinStartedAtRef.current = Date.now();
     setErrorMsg(null);
     setRoomCode(code);
     roomCodeRef.current = code;
     setIsHost(false);
     isHostRef.current = false;
+    // Clear any stale peer ID from a previous room before joining
+    setSelfId('');
+    selfIdRef.current = '';
     setPlayers([]);
     playersRef.current = [];
-    setConnectionNote('Connecting to room host via WebRTC…');
+    setConnectionNote('Connecting to signaling relays…');
     setScreen('lobby');
+
+    const sendMyHello = (target?: string) => {
+      netRef.current.sendHello(
+        {
+          name: profileRef.current.name.trim() || 'Player',
+          loadout: profileRef.current.loadout,
+        },
+        target
+      );
+    };
+
+    // Monitor relay health & retry hello handshake until client is listed in the host's lobby
+    joinMonitorRef.current = window.setInterval(() => {
+      if (screenRef.current !== 'lobby' || isHostRef.current) {
+        stopJoinMonitor();
+        return;
+      }
+      const peers = netRef.current.getPeerIds();
+      if (peers.length > 0) {
+        if (!clientSyncedRef.current) {
+          sendMyHello();
+          setConnectionNote('Room host found — syncing lobby…');
+        }
+        return;
+      }
+      const elapsedSec = Math.floor((Date.now() - joinStartedAtRef.current) / 1000);
+      const { open, total } = netRef.current.getRelayStats();
+      if (elapsedSec >= 12) {
+        setConnectionNote(
+          open === 0
+            ? 'No signaling relays reachable — check internet/VPN and tap Retry.'
+            : `Still searching for room ${code} (${open}/${total} relays open). Verify the code on PC and tap Retry.`
+        );
+      } else if (open > 0) {
+        setConnectionNote(`Searching for room ${code} (${open}/${total} relays open)…`);
+      } else {
+        setConnectionNote('Connecting to signaling relays…');
+      }
+    }, 1500);
 
     await netRef.current.connect(code, false, {
       onSelfReady: (realId) => {
         setSelfId(realId);
         selfIdRef.current = realId;
+        if (!clientSyncedRef.current && netRef.current.getPeerIds().length > 0) {
+          sendMyHello();
+        }
       },
-      onPeerJoin: () => {
-        netRef.current.sendHello({
-          name: profileRef.current.name.trim() || 'Player',
-          loadout: profileRef.current.loadout,
-        });
+      onPeerJoin: (peerId) => {
+        sendMyHello(peerId);
+        if (!clientSyncedRef.current) {
+          setConnectionNote('Connected to peer — syncing lobby…');
+        }
       },
       onLobby: (data) => {
-        setConnectionNote(null);
         setRoomCode(data.roomCode);
         setPlayers(data.players);
         playersRef.current = data.players;
@@ -505,26 +580,28 @@ export default function App() {
         settingsRef.current = data.settings;
         setMapSeed(data.mapSeed);
         mapSeedRef.current = data.mapSeed;
-        if (
-          selfIdRef.current &&
-          !data.players.some((p) => p.id === selfIdRef.current)
-        ) {
-          netRef.current.sendHello(
-            {
-              name: profileRef.current.name.trim() || 'Player',
-              loadout: profileRef.current.loadout,
-            },
-            data.hostId
-          );
+        const listed =
+          Boolean(selfIdRef.current) &&
+          data.players.some((p) => p.id === selfIdRef.current);
+        if (listed) {
+          clientSyncedRef.current = true;
+          stopJoinMonitor();
+          setConnectionNote(null);
+        } else {
+          // Always re-send hello even if selfId hasn't finished resolving yet
+          sendMyHello(data.hostId);
+          setConnectionNote('Joining lobby roster…');
         }
       },
       onReject: (data) => {
+        stopJoinMonitor();
         void netRef.current.leave();
         setErrorMsg(data.message);
         setScreen('menu');
         startAmbientDemo();
       },
       onStart: (data) => {
+        stopJoinMonitor();
         setSettings(data.settings);
         setMapSeed(data.mapSeed);
         setPlayers(data.players);
@@ -560,6 +637,7 @@ export default function App() {
           setScreen('lobby');
           setMatchSummary(null);
         } else if (ctrl.kind === 'host_closing') {
+          stopJoinMonitor();
           void netRef.current.leave();
           setErrorMsg('The host closed the room.');
           setScreen('menu');
@@ -569,25 +647,30 @@ export default function App() {
       onPeerLeave: (peerId) => {
         const hostPlayer = playersRef.current.find((p) => p.isHost);
         if (hostPlayer && hostPlayer.id === peerId) {
+          stopJoinMonitor();
           void netRef.current.leave();
           setErrorMsg('Disconnected from room host.');
           setScreen('menu');
           startAmbientDemo();
         }
       },
-      onError: () => {
-        setConnectionNote('Checking WebRTC connection…');
+      onError: (msg) => {
+        setConnectionNote(msg);
       },
     });
-  }, [handleMatchEnd, startAmbientDemo]);
+  }, [handleMatchEnd, processRivalryEvent, startAmbientDemo, stopJoinMonitor]);
 
   // Leave room / return to main menu
   const handleLeave = useCallback(async () => {
     sound.playClick();
+    stopJoinMonitor();
+    clientSyncedRef.current = false;
     if (isHostRef.current) {
       netRef.current.sendControl({ kind: 'host_closing' });
     }
     await netRef.current.leave();
+    setSelfId('');
+    selfIdRef.current = '';
     setPlayers([]);
     setMatchSummary(null);
     setRoomCode('');
@@ -600,7 +683,7 @@ export default function App() {
     engineRef.current.nemesisId = null;
     setScreen('menu');
     startAmbientDemo();
-  }, [startAmbientDemo]);
+  }, [startAmbientDemo, stopJoinMonitor]);
 
   // Host starts the match
   const handleStartMatch = useCallback(() => {
@@ -1093,6 +1176,11 @@ export default function App() {
           }}
           onToggleSound={() => {
             updateProfile((p) => ({ ...p, soundEnabled: !p.soundEnabled }));
+          }}
+          onRetry={() => {
+            if (lastJoinCodeRef.current) {
+              void handleJoinRoom(lastJoinCodeRef.current);
+            }
           }}
         />
       )}

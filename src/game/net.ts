@@ -1,5 +1,6 @@
-import { joinRoom, type Room } from 'trystero';
+import { getRelaySockets, joinRoom, type Room } from 'trystero';
 import type {
+  EmoteId,
   GameEvent,
   GameSnapshot,
   NetControl,
@@ -8,11 +9,39 @@ import type {
   NetLobby,
   NetReady,
   NetReject,
-  EmoteId,
   NetStartMatch,
 } from './types';
 
 const APP_ID = 'tank-arena-p2p-v1';
+
+// Curated global high-uptime relays from Trystero v0.27.1's verified defaultRelayUrls
+// (all support NIP-16 ephemeral events). Explicitly pinned so PC & mobile never get stuck
+// on slow/obscure community relays from the random 5-of-30 shuffle.
+const RELIABLE_RELAYS: string[] = [
+  'wss://nos.lol',
+  'wss://relay.primal.net',
+  'wss://relay.snort.social',
+  'wss://nostr.bitcoiner.social',
+  'wss://nostr-01.yakihonne.com',
+  'wss://yabu.me',
+  'wss://relay.nostr.com',
+  'wss://nostr.21crypto.ch',
+];
+
+// Public Open Relay TURN fallback so mobile 4G/5G (CGNAT / symmetric NAT) and strict
+// Wi-Fi firewalls can relay WebRTC traffic when direct hole-punching fails.
+// Default Google + Cloudflare STUN servers remain active alongside this.
+const PUBLIC_TURN_SERVERS = [
+  {
+    urls: [
+      'turn:openrelay.metered.ca:80',
+      'turn:openrelay.metered.ca:443',
+      'turn:openrelay.metered.ca:443?transport=tcp',
+    ],
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+];
 
 // Readable room codes without ambiguous chars (O, 0, I, 1)
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -43,11 +72,12 @@ export interface NetCallbacks {
   onReject?: (data: NetReject, peerId: string) => void;
   onControl?: (data: NetControl, peerId: string) => void;
   onEmote?: (data: { emote: EmoteId }, peerId: string) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, code?: string) => void;
 }
 
 export class TankNet {
   private room: Room | null = null;
+  private peers = new Set<string>();
   public selfId = '';
   public roomCode = '';
   public isHost = false;
@@ -64,6 +94,21 @@ export class TankNet {
   private sendControlFn?: (data: NetControl, target?: string) => void;
   private sendEmoteFn?: (data: { emote: EmoteId }, target?: string) => void;
 
+  public getPeerIds(): string[] {
+    return Array.from(this.peers);
+  }
+
+  public getRelayStats(): { open: number; total: number } {
+    try {
+      const sockets = getRelaySockets();
+      const urls = Object.keys(sockets);
+      const open = urls.filter((u) => sockets[u]?.readyState === WebSocket.OPEN).length;
+      return { open, total: Math.max(RELIABLE_RELAYS.length, urls.length) };
+    } catch {
+      return { open: 0, total: RELIABLE_RELAYS.length };
+    }
+  }
+
   public async connect(
     roomCode: string,
     isHost: boolean,
@@ -73,13 +118,35 @@ export class TankNet {
     this.destroyed = false;
     this.roomCode = normalizeRoomCode(roomCode);
     this.isHost = isHost;
+    this.peers.clear();
 
     // Fallback local ID before room resolves so solo bots work instantaneously even offline
     this.selfId = `local_${Math.random().toString(36).slice(2, 10)}`;
 
+    // WebRTC + Trystero require Web Crypto API (HTTPS or localhost)
+    if (typeof window !== 'undefined' && !window.crypto?.subtle) {
+      callbacks.onError?.(
+        'Multiplayer requires HTTPS (open the GitHub Pages URL or localhost).',
+        'insecure-context'
+      );
+      return this.selfId;
+    }
+
     try {
-      const room = joinRoom({ appId: APP_ID }, `room-${this.roomCode}`);
+      const room = joinRoom(
+        {
+          appId: APP_ID,
+          relayConfig: {
+            urls: RELIABLE_RELAYS,
+            warnOnRelayFailure: false,
+          },
+          turnConfig: PUBLIC_TURN_SERVERS,
+        },
+        `room-${this.roomCode}`
+      );
       this.room = room;
+
+      const isActive = () => !this.destroyed && this.room === room;
 
       const helloAct = room.makeAction<NetHello>('hello');
       const lobbyAct = room.makeAction<NetLobby>('lobby');
@@ -123,41 +190,79 @@ export class TankNet {
         emoteAct.send(data, target ? { target } : undefined).catch(() => {});
       };
 
-      helloAct.onMessage((d, { peerId }) => callbacks.onHello?.(d, peerId));
-      lobbyAct.onMessage((d, { peerId }) => callbacks.onLobby?.(d, peerId));
-      readyAct.onMessage((d, { peerId }) => callbacks.onReady?.(d, peerId));
-      startAct.onMessage((d, { peerId }) => callbacks.onStart?.(d, peerId));
-      inputAct.onMessage((d, { peerId }) => callbacks.onInput?.(d, peerId));
-      stateAct.onMessage((d, { peerId }) => callbacks.onState?.(d, peerId));
-      eventAct.onMessage((d, { peerId }) => callbacks.onEvent?.(d, peerId));
-      rejectAct.onMessage((d, { peerId }) => callbacks.onReject?.(d, peerId));
-      ctrlAct.onMessage((d, { peerId }) => callbacks.onControl?.(d, peerId));
-      emoteAct.onMessage((d, { peerId }) => callbacks.onEmote?.(d, peerId));
-
-      room.onPeerJoin(({ peerId }) => {
-        if (this.destroyed) return;
-        callbacks.onPeerJoin?.(peerId);
+      helloAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onHello?.(d, peerId);
       });
+      lobbyAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onLobby?.(d, peerId);
+      });
+      readyAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onReady?.(d, peerId);
+      });
+      startAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onStart?.(d, peerId);
+      });
+      inputAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onInput?.(d, peerId);
+      });
+      stateAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onState?.(d, peerId);
+      });
+      eventAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onEvent?.(d, peerId);
+      });
+      rejectAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onReject?.(d, peerId);
+      });
+      ctrlAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onControl?.(d, peerId);
+      });
+      emoteAct.onMessage((d, { peerId }) => {
+        if (isActive()) callbacks.onEmote?.(d, peerId);
+      });
+
+      room.onPeerJoin(
+        ({ peerId }) => {
+          if (!isActive()) return;
+          this.peers.add(peerId);
+          callbacks.onPeerJoin?.(peerId);
+        },
+        { replay: true }
+      );
       room.onPeerLeave(({ peerId }) => {
-        if (this.destroyed) return;
+        if (!isActive()) return;
+        this.peers.delete(peerId);
         callbacks.onPeerLeave?.(peerId);
       });
       room.onError((err) => {
-        if (this.destroyed) return;
-        // Relay warnings shouldn't break offline bot play
-        if (err.code === 'peer-connect-failed' || err.code === 'handshake-failed') {
-          callbacks.onError?.(err.message);
+        if (!isActive()) return;
+        if (err.code === 'relay-failed') {
+          callbacks.onError?.(
+            'Could not reach signaling relays. Check your connection/VPN and tap Retry.',
+            err.code
+          );
+        } else if (err.code === 'peer-connect-failed' || err.code === 'handshake-failed') {
+          callbacks.onError?.(
+            'Direct WebRTC connection blocked — retrying via relay…',
+            err.code
+          );
+        } else if (err.code === 'decrypt-failed') {
+          callbacks.onError?.(
+            'Handshake mismatch while connecting to room — tap Retry.',
+            err.code
+          );
         }
       });
 
       const selfInfo = await room.getSelf();
-      if (!this.destroyed && selfInfo?.peerId) {
+      if (isActive() && selfInfo?.peerId) {
         this.selfId = selfInfo.peerId;
         callbacks.onSelfReady?.(this.selfId);
       }
     } catch (err) {
       callbacks.onError?.(
-        err instanceof Error ? err.message : 'Could not initialize WebRTC room'
+        err instanceof Error ? err.message : 'Could not initialize WebRTC room',
+        'init-failed'
       );
     }
 
@@ -197,6 +302,7 @@ export class TankNet {
 
   public async leave(): Promise<void> {
     this.destroyed = true;
+    this.peers.clear();
     const r = this.room;
     this.room = null;
     this.sendHelloFn = undefined;

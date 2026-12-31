@@ -153,12 +153,17 @@ export function MainMenu({
                 onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
                 placeholder="Room code"
                 maxLength={8}
+                autoCapitalize="characters"
+                autoCorrect="off"
+                autoComplete="off"
+                spellCheck={false}
+                enterKeyHint="go"
                 aria-label="Room code"
                 className="font-mono-num h-11 flex-1 min-w-0 rounded-md border border-white/15 bg-[#0e1215] px-3.5 text-sm font-bold tracking-[0.18em] text-[#f0f3f1] uppercase placeholder:tracking-normal placeholder:font-normal placeholder:text-[#5f6b70] focus:border-[#e5a91a] focus:outline-none"
               />
               <button
                 type="submit"
-                disabled={joinCode.trim().length < 3}
+                disabled={normalizeRoomCode(joinCode).length < 3}
                 className="flex h-11 items-center gap-1.5 rounded-md border border-white/18 bg-[#1e262b] px-4 text-sm font-bold text-[#f0f3f1] transition-colors hover:border-[#e5a91a] hover:bg-[#273137] disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <span>Join Room</span>

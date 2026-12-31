@@ -43,6 +43,7 @@ interface LobbyProps {
   onOpenArmory: () => void;
   onToggleLowResources: () => void;
   onToggleSound: () => void;
+  onRetry?: () => void;
 }
 
 export function Lobby({
@@ -64,6 +65,7 @@ export function Lobby({
   onOpenArmory,
   onToggleLowResources,
   onToggleSound,
+  onRetry,
 }: LobbyProps) {
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -249,7 +251,28 @@ export function Lobby({
               );
             })}
 
-            {players.length < MAX_PLAYERS &&
+            {!isHost && players.length === 0 && (
+              <div className="col-span-full flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-[#e5a91a]/35 bg-[#e5a91a]/6 px-5 py-8 text-center">
+                <p className="text-sm font-semibold text-[#f0f3f1]">
+                  Searching for room <span className="font-mono-num text-[#f5c442]">{roomCode}</span>…
+                </p>
+                <p className="max-w-xs text-xs text-[#98a4a9]">
+                  {connectionNote ?? 'Keep this tab open while connecting via WebRTC.'}
+                </p>
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="mt-1 flex h-9 items-center gap-1.5 rounded-md border border-[#e5a91a]/60 bg-[#1f282e] px-4 text-xs font-bold text-[#f7c84b] hover:border-[#e5a91a] cursor-pointer"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>Retry Connection</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {players.length < MAX_PLAYERS && (isHost || players.length > 0) &&
               Array.from({ length: Math.min(2, MAX_PLAYERS - players.length) }).map((_, i) => (
                 <div
                   key={`empty-${i}`}
