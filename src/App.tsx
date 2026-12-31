@@ -516,7 +516,7 @@ export default function App() {
     selfIdRef.current = '';
     setPlayers([]);
     playersRef.current = [];
-    setConnectionNote('Connecting to signaling relays…');
+    setConnectionNote('Connecting to signaling servers…');
     setScreen('lobby');
 
     const sendMyHello = (target?: string) => {
@@ -548,13 +548,13 @@ export default function App() {
       if (elapsedSec >= 12) {
         setConnectionNote(
           open === 0
-            ? 'No signaling relays reachable — check internet/VPN and tap Retry.'
-            : `Still searching for room ${code} (${open}/${total} relays open). Verify the code on PC and tap Retry.`
+            ? 'No signaling servers reachable — check internet/VPN and tap Retry.'
+            : `Still searching for room ${code} (${open}/${total} servers open). Verify the code on both devices and tap Retry.`
         );
       } else if (open > 0) {
-        setConnectionNote(`Searching for room ${code} (${open}/${total} relays open)…`);
+        setConnectionNote(`Searching for room ${code} (${open}/${total} servers open)…`);
       } else {
-        setConnectionNote('Connecting to signaling relays…');
+        setConnectionNote('Connecting to signaling servers…');
       }
     }, 1500);
 

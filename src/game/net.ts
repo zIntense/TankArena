@@ -1,4 +1,4 @@
-import { getRelaySockets, joinRoom, type Room } from 'trystero';
+import { getRelaySockets, joinRoom, type Room } from '@trystero-p2p/mqtt';
 import type {
   EmoteId,
   GameEvent,
@@ -12,31 +12,27 @@ import type {
   NetStartMatch,
 } from './types';
 
-const APP_ID = 'tank-arena-p2p-v1';
+const APP_ID = 'tank-arena-p2p-v2';
 
-// Curated global high-uptime relays from Trystero v0.27.1's verified defaultRelayUrls
-// (all support NIP-16 ephemeral events). Explicitly pinned so PC & mobile never get stuck
-// on slow/obscure community relays from the random 5-of-30 shuffle.
-const RELIABLE_RELAYS: string[] = [
-  'wss://nos.lol',
-  'wss://relay.primal.net',
-  'wss://relay.snort.social',
-  'wss://nostr.bitcoiner.social',
-  'wss://nostr-01.yakihonne.com',
-  'wss://yabu.me',
-  'wss://relay.nostr.com',
-  'wss://nostr.21crypto.ch',
+// Public TLS MQTT-over-WebSocket brokers (from @trystero-p2p/mqtt v0.27.1).
+// Unlike Nostr relays, MQTT brokers have NO clock-skew filtering (subscribeSince)
+// and NO NIP-16 ephemeral-event drops, so PC <-> mobile discovery is instant and global.
+const MQTT_BROKERS: string[] = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://test.mosquitto.org:8081/mqtt',
 ];
 
-// Public Open Relay TURN fallback so mobile 4G/5G (CGNAT / symmetric NAT) and strict
-// Wi-Fi firewalls can relay WebRTC traffic when direct hole-punching fails.
-// Default Google + Cloudflare STUN servers remain active alongside this.
+// Public Open Relay TURN fallback so mobile 4G/5G (CGNAT / symmetric NAT), strict Wi-Fi,
+// and distant players across different countries can connect when direct P2P hole-punching fails.
+// Trystero's default Google + Cloudflare STUN servers remain active alongside these.
 const PUBLIC_TURN_SERVERS = [
   {
     urls: [
       'turn:openrelay.metered.ca:80',
       'turn:openrelay.metered.ca:443',
       'turn:openrelay.metered.ca:443?transport=tcp',
+      'turns:openrelay.metered.ca:443?transport=tcp',
     ],
     username: 'openrelayproject',
     credential: 'openrelayproject',
@@ -103,9 +99,9 @@ export class TankNet {
       const sockets = getRelaySockets();
       const urls = Object.keys(sockets);
       const open = urls.filter((u) => sockets[u]?.readyState === WebSocket.OPEN).length;
-      return { open, total: Math.max(RELIABLE_RELAYS.length, urls.length) };
+      return { open, total: Math.max(MQTT_BROKERS.length, urls.length) };
     } catch {
-      return { open: 0, total: RELIABLE_RELAYS.length };
+      return { open: 0, total: MQTT_BROKERS.length };
     }
   }
 
@@ -137,8 +133,8 @@ export class TankNet {
         {
           appId: APP_ID,
           relayConfig: {
-            urls: RELIABLE_RELAYS,
-            warnOnRelayFailure: false,
+            urls: MQTT_BROKERS,
+            warnOnRelayFailure: true,
           },
           turnConfig: PUBLIC_TURN_SERVERS,
         },
@@ -225,6 +221,7 @@ export class TankNet {
         ({ peerId }) => {
           if (!isActive()) return;
           this.peers.add(peerId);
+          console.info(`[TankNet] Peer joined: ${peerId}`);
           callbacks.onPeerJoin?.(peerId);
         },
         { replay: true }
@@ -232,18 +229,20 @@ export class TankNet {
       room.onPeerLeave(({ peerId }) => {
         if (!isActive()) return;
         this.peers.delete(peerId);
+        console.info(`[TankNet] Peer left: ${peerId}`);
         callbacks.onPeerLeave?.(peerId);
       });
       room.onError((err) => {
         if (!isActive()) return;
+        console.warn(`[TankNet] ${err.code}: ${err.message}`);
         if (err.code === 'relay-failed') {
           callbacks.onError?.(
-            'Could not reach signaling relays. Check your connection/VPN and tap Retry.',
+            'Could not reach signaling servers. Check your connection/VPN and tap Retry.',
             err.code
           );
         } else if (err.code === 'peer-connect-failed' || err.code === 'handshake-failed') {
           callbacks.onError?.(
-            'Direct WebRTC connection blocked — retrying via relay…',
+            'Direct WebRTC blocked by network — trying TURN relay…',
             err.code
           );
         } else if (err.code === 'decrypt-failed') {
@@ -257,9 +256,11 @@ export class TankNet {
       const selfInfo = await room.getSelf();
       if (isActive() && selfInfo?.peerId) {
         this.selfId = selfInfo.peerId;
+        console.info(`[TankNet] Ready in room ${this.roomCode} as ${this.selfId}`);
         callbacks.onSelfReady?.(this.selfId);
       }
     } catch (err) {
+      console.error('[TankNet] Init failed:', err);
       callbacks.onError?.(
         err instanceof Error ? err.message : 'Could not initialize WebRTC room',
         'init-failed'

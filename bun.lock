@@ -7,6 +7,7 @@
       "dependencies": {
         "@google/genai": "^2.4.0",
         "@tailwindcss/vite": "^4.3.3",
+        "@trystero-p2p/mqtt": "0.27.1",
         "@vitejs/plugin-react": "^6.1.1",
         "dotenv": "^17.2.3",
         "express": "^4.21.2",
@@ -181,6 +182,8 @@
     "@tailwindcss/vite": ["@tailwindcss/vite@4.3.5", "", { "dependencies": { "@tailwindcss/node": "4.3.5", "@tailwindcss/oxide": "4.3.5", "tailwindcss": "4.3.5" }, "peerDependencies": { "vite": "^5.2.0 || ^6 || ^7 || ^8" } }, "sha512-BCNiY0a1ZjdOHVqw7kyb7U72BwfMF3dfUuN+tQsLWky/J5JOI/r7abibglXfygrZhVO/3u3V+E25kkKTeMkXaQ=="],
 
     "@trystero-p2p/core": ["@trystero-p2p/core@0.27.1", "", {}, "sha512-P3MLTNu9vFjSPW3exdD9U0EEg8eAjcDnKGQ6wVGs/PwgbbJmJvim0bxSajWafOTETRYJCLkbtVCTECoItQ29nQ=="],
+
+    "@trystero-p2p/mqtt": ["@trystero-p2p/mqtt@0.27.1", "", { "dependencies": { "@trystero-p2p/core": "0.27.1" } }, "sha512-Ci2EtWLJs4tisSF9VH29qlwhOEXJPisXVE7A1nRnXhQu2V8t7/Z/UAUZVL4WnPyR3OzSZJTdnGXX1CMKeque4A=="],
 
     "@trystero-p2p/nostr": ["@trystero-p2p/nostr@0.27.1", "", { "dependencies": { "@noble/secp256k1": "^3.3.0", "@trystero-p2p/core": "0.27.1" } }, "sha512-NREPc6fuCCvPOUuFRsOV0JTmLBcVti6ik+W2Q9VkPobJvQYPySw9ZuCDl3+ksGKxsHUOcs/IYrEifYVZIxEszw=="],
 
