@@ -782,6 +782,20 @@ export class GameEngine {
           tank.y = target.y;
           tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 16));
         }
+
+        // Instant local shot feedback (recoil, camera shake, shot sound) without waiting for host round-trip
+        if (tank.fireCooldown > 0) tank.fireCooldown = Math.max(0, tank.fireCooldown - dt);
+        if (!this.winnerPhase && this.countdown <= 0 && localInput.fire && tank.fireCooldown <= 0) {
+          const pu = tank.powerUps;
+          let cdMult = 1.0;
+          if (pu.rapid > 0) cdMult *= 0.65;
+          if (pu.triple > 0) cdMult *= 1.45;
+          if (pu.heavy > 0) cdMult *= 1.3;
+          tank.fireCooldown = BASE_FIRE_COOLDOWN * cdMult;
+          tank.recoil = pu.heavy > 0 ? 8.5 : pu.triple > 0 ? 7 : 5.5;
+          this.cameraShake = Math.max(this.cameraShake, pu.heavy > 0 ? 4.2 : 2.2);
+          if (!this.ambientDemo) sound.playShot(pu.heavy > 0);
+        }
       } else if (target) {
         const dist = Math.hypot(target.x - tank.x, target.y - tank.y);
         if (dist > 140) {
@@ -1374,11 +1388,12 @@ export class GameEngine {
       case 'shot': {
         if (!this.ambientDemo) {
           const isMe = ev.ownerId === this.selfId;
-          if (isMe || this.isCloseToCamera(ev.x, ev.y, 680)) {
+          // On clients, local shot sound already played immediately during prediction
+          if ((isMe && this.isHost) || (!isMe && this.isCloseToCamera(ev.x, ev.y, 680))) {
             sound.playShot(ev.heavy);
           }
         }
-        if (ev.ownerId === this.selfId) {
+        if (ev.ownerId === this.selfId && this.isHost) {
           this.cameraShake = Math.max(this.cameraShake, ev.heavy ? 4.5 : 2.5);
         }
         if (!this.lowResources) {
@@ -2073,7 +2088,7 @@ export class GameEngine {
   private broadcastSnapshot(dt: number): void {
     if (this.ambientDemo) return;
     this.snapshotAccum += dt;
-    if (this.snapshotAccum < 0.05) return; // 20 Hz crisp authoritative sync
+    if (this.snapshotAccum < 0.083) return; // 12 Hz compact sync to avoid public broker queueing/lag
     this.snapshotAccum = 0;
     this.tick += 1;
 

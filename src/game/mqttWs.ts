@@ -118,8 +118,9 @@ export class MqttWsClient {
     return !this.closed && this.ready && this.ws?.readyState === WebSocket.OPEN;
   }
 
-  public publish(topic: string, payload: string): boolean {
+  public publish(topic: string, payload: string, dropIfCongested = false): boolean {
     if (!this.isOpen() || !this.ws) return false;
+    if (dropIfCongested && this.ws.bufferedAmount > 4096) return false;
     try {
       this.ws.send(encodePublish(topic, payload));
       return true;
