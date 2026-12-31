@@ -156,6 +156,7 @@ export default function App() {
   const dashPressedRef = useRef(false);
   const inputSeqRef = useRef(0);
   const inputSendAccumRef = useRef(0);
+  const lastSentInputRef = useRef({ dx: 0, dy: 0, fire: false });
   const lastEmoteRef = useRef(0);
 
   // Mobile touch joystick state
@@ -958,11 +959,17 @@ export default function App() {
             eng.step(dt, localInput);
           }
 
-          // Client sends input to host at ~20 Hz (plus instant dash) to stay crisp and light on WebSocket brokers
+          // Client sends input immediately on movement/fire/dash changes, plus 20 Hz continuous updates
           if (isPlay && !isHostRef.current) {
             inputSendAccumRef.current += dt;
-            if (inputSendAccumRef.current >= 0.05 || dash) {
+            const prevSent = lastSentInputRef.current;
+            const inputChanged =
+              Math.abs(dx - prevSent.dx) > 0.1 ||
+              Math.abs(dy - prevSent.dy) > 0.1 ||
+              fire !== prevSent.fire;
+            if (inputChanged || dash || inputSendAccumRef.current >= 0.05) {
               inputSendAccumRef.current = 0;
+              lastSentInputRef.current = { dx, dy, fire };
               netRef.current.sendInput({
                 seq: inputSeqRef.current++,
                 dx: Number(dx.toFixed(2)),

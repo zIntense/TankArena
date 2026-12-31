@@ -709,11 +709,80 @@ export class GameEngine {
   }
 
   private stepClient(dt: number, realDt: number, localInput: PlayerInput): void {
-    // Smooth interpolation toward host snapshots
+    // Smooth interpolation for remote tanks & instant client-side prediction for the local tank
     for (const tank of this.tanks) {
       if (!tank.alive) continue;
       const target = this.interpTargets.get(tank.id);
-      if (target) {
+
+      if (tank.id === this.selfId) {
+        // Immediate local turret responsiveness
+        tank.turretAngle = localInput.aimAngle;
+
+        if (this.countdown <= 0) {
+          let mx = clamp(localInput.dx, -1, 1);
+          let my = clamp(localInput.dy, -1, 1);
+          const mag = Math.hypot(mx, my);
+          if (mag > 1) {
+            mx /= mag;
+            my /= mag;
+          }
+          const isMovingLocally = mag > 0.08;
+
+          if (tank.dashTime <= 0) {
+            let speedMult = 1.0;
+            if (tank.powerUps.heavy > 0) speedMult *= 0.88;
+            if (tank.powerUps.giant > 0) speedMult *= 0.86;
+            const speed = BASE_TANK_SPEED * speedMult;
+            const prevX = tank.x;
+            const prevY = tank.y;
+            tank.vx = mx * speed;
+            tank.vy = my * speed;
+            tank.x += tank.vx * dt;
+            tank.y += tank.vy * dt;
+            this.resolveTankWorldCollision(tank);
+
+            if (isMovingLocally) {
+              const moveAngle = Math.atan2(my, mx);
+              tank.bodyAngle = lerpAngle(tank.bodyAngle, moveAngle, Math.min(1, dt * 11));
+            }
+            const moved = Math.hypot(tank.x - prevX, tank.y - prevY);
+            tank.treadOffset += moved * 0.45;
+            if (moved > 0.35 && !this.lowResources) {
+              this.emitTankTrail(tank, dt);
+            }
+          }
+
+          // Reconcile smoothly with host authoritative position without fighting active input
+          if (target) {
+            const errX = target.x - tank.x;
+            const errY = target.y - tank.y;
+            const dist = Math.hypot(errX, errY);
+            if (dist > 190) {
+              tank.x = target.x;
+              tank.y = target.y;
+            } else if (tank.dashTime > 0) {
+              tank.x += errX * Math.min(1, dt * 18);
+              tank.y += errY * Math.min(1, dt * 18);
+              tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 16));
+            } else if (isMovingLocally) {
+              // While holding W/A/S/D, ignore normal latency offset (<95px) so the tank never rubberbands backward
+              if (dist > 95) {
+                tank.x += errX * Math.min(1, dt * 5);
+                tank.y += errY * Math.min(1, dt * 5);
+              }
+            } else if (dist > 1.5) {
+              // When stopped, glide cleanly onto the exact host position
+              tank.x += errX * Math.min(1, dt * 10);
+              tank.y += errY * Math.min(1, dt * 10);
+              tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 12));
+            }
+          }
+        } else if (target) {
+          tank.x = target.x;
+          tank.y = target.y;
+          tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 16));
+        }
+      } else if (target) {
         const dist = Math.hypot(target.x - tank.x, target.y - tank.y);
         if (dist > 140) {
           tank.x = target.x;
@@ -721,22 +790,18 @@ export class GameEngine {
         } else {
           const prevX = tank.x;
           const prevY = tank.y;
-          tank.x += (target.x - tank.x) * Math.min(1, dt * 15);
-          tank.y += (target.y - tank.y) * Math.min(1, dt * 15);
+          tank.x += (target.x - tank.x) * Math.min(1, dt * 20);
+          tank.y += (target.y - tank.y) * Math.min(1, dt * 20);
           const moved = Math.hypot(tank.x - prevX, tank.y - prevY);
           tank.treadOffset += moved * 0.45;
           if (moved > 0.35 && !this.lowResources) {
             this.emitTankTrail(tank, dt);
           }
         }
-        tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 14));
-        if (tank.id === this.selfId) {
-          // Local responsive turret feel
-          tank.turretAngle = localInput.aimAngle;
-        } else {
-          tank.turretAngle = lerpAngle(tank.turretAngle, target.turretAngle, Math.min(1, dt * 18));
-        }
+        tank.bodyAngle = lerpAngle(tank.bodyAngle, target.bodyAngle, Math.min(1, dt * 16));
+        tank.turretAngle = lerpAngle(tank.turretAngle, target.turretAngle, Math.min(1, dt * 22));
       }
+
       if (tank.dashTime > 0) tank.dashTime = Math.max(0, tank.dashTime - dt);
     }
 

@@ -92,7 +92,7 @@ export class TankNet {
   private clients: MqttWsClient[] = [];
   private callbacks: NetCallbacks = {};
   private peersLastSeen = new Map<string, number>();
-  private peerBrokerIdx = new Map<string, number>();
+  private peerBrokers = new Map<string, Set<number>>();
   private lastInputSeq = new Map<string, number>();
   private lastStateSeq = -1;
   private seenMsgIds = new Set<string>();
@@ -138,7 +138,7 @@ export class TankNet {
     this.highFreqSeq = 1;
     this.lastStateSeq = -1;
     this.peersLastSeen.clear();
-    this.peerBrokerIdx.clear();
+    this.peerBrokers.clear();
     this.lastInputSeq.clear();
     this.seenMsgIds.clear();
     this.seenMsgQueue = [];
@@ -176,7 +176,7 @@ export class TankNet {
       for (const [peerId, ts] of Array.from(this.peersLastSeen.entries())) {
         if (now - ts > PEER_TIMEOUT_MS) {
           this.peersLastSeen.delete(peerId);
-          this.peerBrokerIdx.delete(peerId);
+          this.peerBrokers.delete(peerId);
           this.lastInputSeq.delete(peerId);
           console.info(`[TankNet] Peer timed out: ${peerId}`);
           this.callbacks.onPeerLeave?.(peerId);
@@ -220,11 +220,16 @@ export class TankNet {
     }
 
     const peerId = env.f;
-    this.peerBrokerIdx.set(peerId, brokerIdx);
+    let bSet = this.peerBrokers.get(peerId);
+    if (!bSet) {
+      bSet = new Set<number>();
+      this.peerBrokers.set(peerId, bSet);
+    }
+    bSet.add(brokerIdx);
 
     if (env.t === 'bye') {
       if (this.peersLastSeen.delete(peerId)) {
-        this.peerBrokerIdx.delete(peerId);
+        this.peerBrokers.delete(peerId);
         this.lastInputSeq.delete(peerId);
         console.info(`[TankNet] Peer left: ${peerId}`);
         this.callbacks.onPeerLeave?.(peerId);
@@ -317,13 +322,25 @@ export class TankNet {
     const msg: WireEnvelope = { ...env, sq: this.highFreqSeq++ };
     const payload = JSON.stringify(msg);
 
+    const pickBestOpenBroker = (brokers: Set<number>): number | null => {
+      // Priority order: EMQX (0) -> HiveMQ (1) -> Mosquitto (2)
+      for (let i = 0; i < this.clients.length; i++) {
+        if (brokers.has(i) && this.clients[i]?.isOpen()) return i;
+      }
+      return null;
+    };
+
     const targets = new Set<number>();
     if (env.to) {
-      const idx = this.peerBrokerIdx.get(env.to);
-      if (idx !== undefined && this.clients[idx]?.isOpen()) targets.add(idx);
+      const bSet = this.peerBrokers.get(env.to);
+      if (bSet) {
+        const best = pickBestOpenBroker(bSet);
+        if (best !== null) targets.add(best);
+      }
     } else {
-      for (const idx of this.peerBrokerIdx.values()) {
-        if (this.clients[idx]?.isOpen()) targets.add(idx);
+      for (const bSet of this.peerBrokers.values()) {
+        const best = pickBestOpenBroker(bSet);
+        if (best !== null) targets.add(best);
       }
     }
 
@@ -394,7 +411,7 @@ export class TankNet {
     const oldClients = this.clients;
     this.clients = [];
     this.peersLastSeen.clear();
-    this.peerBrokerIdx.clear();
+    this.peerBrokers.clear();
     this.lastInputSeq.clear();
     for (const c of oldClients) {
       c.close();
