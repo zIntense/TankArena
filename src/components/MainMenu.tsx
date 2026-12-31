@@ -252,7 +252,7 @@ export function MainMenu({
 
       {/* Quiet Footer */}
       <footer className="flex items-center justify-between text-xs text-[#7d8a90]">
-        <span>WebRTC peer-to-peer · No server or account required</span>
+        <span>Online multiplayer (WSS) · No account or install required</span>
         <span>Shift / Right-Click to Dash when powered up</span>
       </footer>
     </div>

@@ -257,7 +257,7 @@ export function Lobby({
                   Searching for room <span className="font-mono-num text-[#f5c442]">{roomCode}</span>…
                 </p>
                 <p className="max-w-xs text-xs text-[#98a4a9]">
-                  {connectionNote ?? 'Keep this tab open while connecting via WebRTC.'}
+                  {connectionNote ?? 'Keep this tab open while connecting to the room.'}
                 </p>
                 {onRetry && (
                   <button

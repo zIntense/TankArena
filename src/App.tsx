@@ -353,7 +353,7 @@ export default function App() {
     mapSeedRef.current = seed;
     setSettings(DEFAULT_SETTINGS);
     settingsRef.current = DEFAULT_SETTINGS;
-    setConnectionNote('Room ready — waiting for players to join via WebRTC');
+    setConnectionNote('Room ready — share the code to invite players');
 
     const initialHostId = `host_${Math.random().toString(36).slice(2, 8)}`;
     setSelfId(initialHostId);
@@ -564,6 +564,12 @@ export default function App() {
         selfIdRef.current = realId;
         if (!clientSyncedRef.current && netRef.current.getPeerIds().length > 0) {
           sendMyHello();
+        }
+      },
+      onBrokerOpen: () => {
+        if (!clientSyncedRef.current) {
+          sendMyHello();
+          setConnectionNote(`Connected to server — joining room ${code}…`);
         }
       },
       onPeerJoin: (peerId) => {
@@ -952,10 +958,10 @@ export default function App() {
             eng.step(dt, localInput);
           }
 
-          // Client sends input to host at ~30 Hz
+          // Client sends input to host at ~20 Hz (plus instant dash) to stay crisp and light on WebSocket brokers
           if (isPlay && !isHostRef.current) {
             inputSendAccumRef.current += dt;
-            if (inputSendAccumRef.current >= 0.033 || dash) {
+            if (inputSendAccumRef.current >= 0.05 || dash) {
               inputSendAccumRef.current = 0;
               netRef.current.sendInput({
                 seq: inputSeqRef.current++,

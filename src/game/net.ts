@@ -1,4 +1,4 @@
-import { getRelaySockets, joinRoom, type Room } from '@trystero-p2p/mqtt';
+import { MqttWsClient } from './mqttWs';
 import type {
   EmoteId,
   GameEvent,
@@ -12,32 +12,19 @@ import type {
   NetStartMatch,
 } from './types';
 
-const APP_ID = 'tank-arena-p2p-v2';
-
-// Public TLS MQTT-over-WebSocket brokers (from @trystero-p2p/mqtt v0.27.1).
-// Unlike Nostr relays, MQTT brokers have NO clock-skew filtering (subscribeSince)
-// and NO NIP-16 ephemeral-event drops, so PC <-> mobile discovery is instant and global.
+// Secure TLS WebSocket MQTT brokers (port 8084/8884/8081).
+// Pure WSS transport: bypasses WebRTC, STUN/TURN, NAT/CGNAT, mobile carrier blocks,
+// adblockers, and device clock-skew issues. Works globally across PC, mobile, and distant countries.
 const MQTT_BROKERS: string[] = [
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
   'wss://test.mosquitto.org:8081/mqtt',
 ];
 
-// Public Open Relay TURN fallback so mobile 4G/5G (CGNAT / symmetric NAT), strict Wi-Fi,
-// and distant players across different countries can connect when direct P2P hole-punching fails.
-// Trystero's default Google + Cloudflare STUN servers remain active alongside these.
-const PUBLIC_TURN_SERVERS = [
-  {
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-      'turns:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-];
+const TOPIC_PREFIX = 'tank-arena-ws-v1';
+const PEER_TIMEOUT_MS = 12000;
+const HEARTBEAT_MS = 2500;
+const MAX_DEDUPE_IDS = 512;
 
 // Readable room codes without ambiguous chars (O, 0, I, 1)
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -54,8 +41,32 @@ export function normalizeRoomCode(raw: string): string {
   return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 }
 
+type MsgType =
+  | 'hello'
+  | 'lobby'
+  | 'ready'
+  | 'start'
+  | 'input'
+  | 'state'
+  | 'event'
+  | 'reject'
+  | 'ctrl'
+  | 'emote'
+  | 'hb'
+  | 'bye';
+
+interface WireEnvelope {
+  t: MsgType;
+  f: string;
+  to?: string;
+  id?: number;
+  sq?: number;
+  d?: unknown;
+}
+
 export interface NetCallbacks {
   onSelfReady?: (peerId: string) => void;
+  onBrokerOpen?: () => void;
   onPeerJoin?: (peerId: string) => void;
   onPeerLeave?: (peerId: string) => void;
   onHello?: (data: NetHello, peerId: string) => void;
@@ -71,38 +82,42 @@ export interface NetCallbacks {
   onError?: (message: string, code?: string) => void;
 }
 
+function generatePeerId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  const time = Date.now().toString(36).slice(-4);
+  return `p_${rand}${time}`;
+}
+
 export class TankNet {
-  private room: Room | null = null;
-  private peers = new Set<string>();
+  private clients: MqttWsClient[] = [];
+  private callbacks: NetCallbacks = {};
+  private peersLastSeen = new Map<string, number>();
+  private peerBrokerIdx = new Map<string, number>();
+  private lastInputSeq = new Map<string, number>();
+  private lastStateSeq = -1;
+  private seenMsgIds = new Set<string>();
+  private seenMsgQueue: string[] = [];
+
+  private msgIdSeq = 1;
+  private highFreqSeq = 1;
+  private hbTimer: number | null = null;
+  private pageHideHandler: (() => void) | null = null;
+  private destroyed = true;
+
   public selfId = '';
   public roomCode = '';
   public isHost = false;
-  private destroyed = false;
 
-  private sendHelloFn?: (data: NetHello, target?: string) => void;
-  private sendLobbyFn?: (data: NetLobby, target?: string) => void;
-  private sendReadyFn?: (data: NetReady, target?: string) => void;
-  private sendStartFn?: (data: NetStartMatch, target?: string) => void;
-  private sendInputFn?: (data: NetInput, target?: string) => void;
-  private sendStateFn?: (data: GameSnapshot, target?: string) => void;
-  private sendEventFn?: (data: GameEvent, target?: string) => void;
-  private sendRejectFn?: (data: NetReject, target?: string) => void;
-  private sendControlFn?: (data: NetControl, target?: string) => void;
-  private sendEmoteFn?: (data: { emote: EmoteId }, target?: string) => void;
+  private topicToHost = '';
+  private topicToAll = '';
 
   public getPeerIds(): string[] {
-    return Array.from(this.peers);
+    return Array.from(this.peersLastSeen.keys());
   }
 
   public getRelayStats(): { open: number; total: number } {
-    try {
-      const sockets = getRelaySockets();
-      const urls = Object.keys(sockets);
-      const open = urls.filter((u) => sockets[u]?.readyState === WebSocket.OPEN).length;
-      return { open, total: Math.max(MQTT_BROKERS.length, urls.length) };
-    } catch {
-      return { open: 0, total: MQTT_BROKERS.length };
-    }
+    const open = this.clients.filter((c) => c.isOpen()).length;
+    return { open, total: MQTT_BROKERS.length };
   }
 
   public async connect(
@@ -111,217 +126,278 @@ export class TankNet {
     callbacks: NetCallbacks
   ): Promise<string> {
     await this.leave();
+
     this.destroyed = false;
     this.roomCode = normalizeRoomCode(roomCode);
     this.isHost = isHost;
-    this.peers.clear();
+    this.callbacks = callbacks;
+    this.selfId = generatePeerId();
+    this.topicToHost = `${TOPIC_PREFIX}/${this.roomCode}/h`;
+    this.topicToAll = `${TOPIC_PREFIX}/${this.roomCode}/a`;
+    this.msgIdSeq = 1;
+    this.highFreqSeq = 1;
+    this.lastStateSeq = -1;
+    this.peersLastSeen.clear();
+    this.peerBrokerIdx.clear();
+    this.lastInputSeq.clear();
+    this.seenMsgIds.clear();
+    this.seenMsgQueue = [];
 
-    // Fallback local ID before room resolves so solo bots work instantaneously even offline
-    this.selfId = `local_${Math.random().toString(36).slice(2, 10)}`;
+    // Immediately notify caller of our stable ID (no async crypto delay!)
+    callbacks.onSelfReady?.(this.selfId);
 
-    // WebRTC + Trystero require Web Crypto API (HTTPS or localhost)
-    if (typeof window !== 'undefined' && !window.crypto?.subtle) {
-      callbacks.onError?.(
-        'Multiplayer requires HTTPS (open the GitHub Pages URL or localhost).',
-        'insecure-context'
-      );
-      return this.selfId;
-    }
+    const subscribeTopic = isHost ? [this.topicToHost] : [this.topicToAll];
 
-    try {
-      const room = joinRoom(
-        {
-          appId: APP_ID,
-          relayConfig: {
-            urls: MQTT_BROKERS,
-            warnOnRelayFailure: true,
-          },
-          turnConfig: PUBLIC_TURN_SERVERS,
+    this.clients = MQTT_BROKERS.map((url, brokerIdx) => {
+      return new MqttWsClient({
+        url,
+        topics: subscribeTopic,
+        onConnect: () => {
+          if (this.destroyed) return;
+          console.info(`[TankNet] Connected to ${url} (room ${this.roomCode})`);
+          // Send immediate heartbeat so host/clients discover each other in <200ms
+          this.sendHeartbeat(brokerIdx);
+          if (!this.isHost) {
+            this.callbacks.onBrokerOpen?.();
+          }
         },
-        `room-${this.roomCode}`
-      );
-      this.room = room;
-
-      const isActive = () => !this.destroyed && this.room === room;
-
-      const helloAct = room.makeAction<NetHello>('hello');
-      const lobbyAct = room.makeAction<NetLobby>('lobby');
-      const readyAct = room.makeAction<NetReady>('ready');
-      const startAct = room.makeAction<NetStartMatch>('start');
-      const inputAct = room.makeAction<NetInput>('input');
-      const stateAct = room.makeAction<GameSnapshot>('state');
-      const eventAct = room.makeAction<GameEvent>('event');
-      const rejectAct = room.makeAction<NetReject>('reject');
-      const ctrlAct = room.makeAction<NetControl>('ctrl');
-      const emoteAct = room.makeAction<{ emote: EmoteId }>('emote');
-
-      this.sendHelloFn = (data, target) => {
-        helloAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendLobbyFn = (data, target) => {
-        lobbyAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendReadyFn = (data, target) => {
-        readyAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendStartFn = (data, target) => {
-        startAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendInputFn = (data, target) => {
-        inputAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendStateFn = (data, target) => {
-        stateAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendEventFn = (data, target) => {
-        eventAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendRejectFn = (data, target) => {
-        rejectAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendControlFn = (data, target) => {
-        ctrlAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-      this.sendEmoteFn = (data, target) => {
-        emoteAct.send(data, target ? { target } : undefined).catch(() => {});
-      };
-
-      helloAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onHello?.(d, peerId);
-      });
-      lobbyAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onLobby?.(d, peerId);
-      });
-      readyAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onReady?.(d, peerId);
-      });
-      startAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onStart?.(d, peerId);
-      });
-      inputAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onInput?.(d, peerId);
-      });
-      stateAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onState?.(d, peerId);
-      });
-      eventAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onEvent?.(d, peerId);
-      });
-      rejectAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onReject?.(d, peerId);
-      });
-      ctrlAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onControl?.(d, peerId);
-      });
-      emoteAct.onMessage((d, { peerId }) => {
-        if (isActive()) callbacks.onEmote?.(d, peerId);
-      });
-
-      room.onPeerJoin(
-        ({ peerId }) => {
-          if (!isActive()) return;
-          this.peers.add(peerId);
-          console.info(`[TankNet] Peer joined: ${peerId}`);
-          callbacks.onPeerJoin?.(peerId);
+        onMessage: (_topic, payload) => {
+          if (this.destroyed) return;
+          this.handleRawMessage(payload, brokerIdx);
         },
-        { replay: true }
-      );
-      room.onPeerLeave(({ peerId }) => {
-        if (!isActive()) return;
-        this.peers.delete(peerId);
-        console.info(`[TankNet] Peer left: ${peerId}`);
-        callbacks.onPeerLeave?.(peerId);
       });
-      room.onError((err) => {
-        if (!isActive()) return;
-        console.warn(`[TankNet] ${err.code}: ${err.message}`);
-        if (err.code === 'relay-failed') {
-          callbacks.onError?.(
-            'Could not reach signaling servers. Check your connection/VPN and tap Retry.',
-            err.code
-          );
-        } else if (err.code === 'peer-connect-failed' || err.code === 'handshake-failed') {
-          callbacks.onError?.(
-            'Direct WebRTC blocked by network — trying TURN relay…',
-            err.code
-          );
-        } else if (err.code === 'decrypt-failed') {
-          callbacks.onError?.(
-            'Handshake mismatch while connecting to room — tap Retry.',
-            err.code
-          );
+    });
+
+    // Periodic heartbeat + stale peer pruning
+    this.hbTimer = window.setInterval(() => {
+      if (this.destroyed) return;
+      this.sendHeartbeat();
+      const now = Date.now();
+      for (const [peerId, ts] of Array.from(this.peersLastSeen.entries())) {
+        if (now - ts > PEER_TIMEOUT_MS) {
+          this.peersLastSeen.delete(peerId);
+          this.peerBrokerIdx.delete(peerId);
+          this.lastInputSeq.delete(peerId);
+          console.info(`[TankNet] Peer timed out: ${peerId}`);
+          this.callbacks.onPeerLeave?.(peerId);
         }
-      });
-
-      const selfInfo = await room.getSelf();
-      if (isActive() && selfInfo?.peerId) {
-        this.selfId = selfInfo.peerId;
-        console.info(`[TankNet] Ready in room ${this.roomCode} as ${this.selfId}`);
-        callbacks.onSelfReady?.(this.selfId);
       }
-    } catch (err) {
-      console.error('[TankNet] Init failed:', err);
-      callbacks.onError?.(
-        err instanceof Error ? err.message : 'Could not initialize WebRTC room',
-        'init-failed'
-      );
-    }
+    }, HEARTBEAT_MS);
+
+    // Send graceful bye when closing tab / switching away permanently
+    this.pageHideHandler = () => {
+      this.publishReliable(this.isHost ? this.topicToAll : this.topicToHost, {
+        t: 'bye',
+        f: this.selfId,
+      });
+    };
+    window.addEventListener('pagehide', this.pageHideHandler);
 
     return this.selfId;
   }
 
+  private handleRawMessage(raw: string, brokerIdx: number): void {
+    let env: WireEnvelope;
+    try {
+      env = JSON.parse(raw) as WireEnvelope;
+    } catch {
+      return;
+    }
+    if (!env || typeof env.t !== 'string' || typeof env.f !== 'string') return;
+    if (env.f === this.selfId) return;
+    if (env.to && env.to !== this.selfId) return;
+
+    // Deduplicate reliable messages arriving across multiple redundant brokers
+    if (env.id !== undefined) {
+      const key = `${env.f}:${env.id}`;
+      if (this.seenMsgIds.has(key)) return;
+      this.seenMsgIds.add(key);
+      this.seenMsgQueue.push(key);
+      if (this.seenMsgQueue.length > MAX_DEDUPE_IDS) {
+        const oldest = this.seenMsgQueue.shift();
+        if (oldest) this.seenMsgIds.delete(oldest);
+      }
+    }
+
+    const peerId = env.f;
+    this.peerBrokerIdx.set(peerId, brokerIdx);
+
+    if (env.t === 'bye') {
+      if (this.peersLastSeen.delete(peerId)) {
+        this.peerBrokerIdx.delete(peerId);
+        this.lastInputSeq.delete(peerId);
+        console.info(`[TankNet] Peer left: ${peerId}`);
+        this.callbacks.onPeerLeave?.(peerId);
+      }
+      return;
+    }
+
+    const isNewPeer = !this.peersLastSeen.has(peerId);
+    this.peersLastSeen.set(peerId, Date.now());
+    if (isNewPeer) {
+      console.info(`[TankNet] Peer discovered: ${peerId}`);
+      this.callbacks.onPeerJoin?.(peerId);
+    }
+
+    switch (env.t) {
+      case 'hb':
+        return;
+      case 'hello':
+        this.callbacks.onHello?.(env.d as NetHello, peerId);
+        return;
+      case 'lobby':
+        this.callbacks.onLobby?.(env.d as NetLobby, peerId);
+        return;
+      case 'ready':
+        this.callbacks.onReady?.(env.d as NetReady, peerId);
+        return;
+      case 'start':
+        this.lastStateSeq = -1;
+        this.callbacks.onStart?.(env.d as NetStartMatch, peerId);
+        return;
+      case 'input': {
+        if (typeof env.sq === 'number') {
+          const prev = this.lastInputSeq.get(peerId) ?? -1;
+          if (env.sq <= prev && prev - env.sq < 10000) return;
+          this.lastInputSeq.set(peerId, env.sq);
+        }
+        this.callbacks.onInput?.(env.d as NetInput, peerId);
+        return;
+      }
+      case 'state': {
+        if (typeof env.sq === 'number') {
+          if (env.sq <= this.lastStateSeq && this.lastStateSeq - env.sq < 10000) return;
+          this.lastStateSeq = env.sq;
+        }
+        this.callbacks.onState?.(env.d as GameSnapshot, peerId);
+        return;
+      }
+      case 'event':
+        this.callbacks.onEvent?.(env.d as GameEvent, peerId);
+        return;
+      case 'reject':
+        this.callbacks.onReject?.(env.d as NetReject, peerId);
+        return;
+      case 'ctrl':
+        this.callbacks.onControl?.(env.d as NetControl, peerId);
+        return;
+      case 'emote':
+        this.callbacks.onEmote?.(env.d as { emote: EmoteId }, peerId);
+        return;
+    }
+  }
+
+  private sendHeartbeat(specificBrokerIdx?: number): void {
+    const topic = this.isHost ? this.topicToAll : this.topicToHost;
+    const payload = JSON.stringify({ t: 'hb', f: this.selfId } satisfies WireEnvelope);
+    if (specificBrokerIdx !== undefined) {
+      this.clients[specificBrokerIdx]?.publish(topic, payload);
+      return;
+    }
+    for (const c of this.clients) {
+      if (c.isOpen()) c.publish(topic, payload);
+    }
+  }
+
+  // Reliable control messages: send across ALL open brokers so even if PC and phone
+  // only share 1 broker, delivery is immediate; receiver deduplicates by msg id.
+  private publishReliable(topic: string, env: Omit<WireEnvelope, 'id'>): void {
+    if (this.destroyed) return;
+    const msg: WireEnvelope = { ...env, id: this.msgIdSeq++ };
+    const payload = JSON.stringify(msg);
+    for (const c of this.clients) {
+      if (c.isOpen()) c.publish(topic, payload);
+    }
+  }
+
+  // High-frequency game updates (state / input): send only on brokers where active peers
+  // were actually observed (falls back to first open broker) to minimize bandwidth.
+  private publishHighFreq(topic: string, env: Omit<WireEnvelope, 'sq'>): void {
+    if (this.destroyed) return;
+    const msg: WireEnvelope = { ...env, sq: this.highFreqSeq++ };
+    const payload = JSON.stringify(msg);
+
+    const targets = new Set<number>();
+    if (env.to) {
+      const idx = this.peerBrokerIdx.get(env.to);
+      if (idx !== undefined && this.clients[idx]?.isOpen()) targets.add(idx);
+    } else {
+      for (const idx of this.peerBrokerIdx.values()) {
+        if (this.clients[idx]?.isOpen()) targets.add(idx);
+      }
+    }
+
+    if (targets.size === 0) {
+      const fallback = this.clients.find((c) => c.isOpen());
+      fallback?.publish(topic, payload);
+      return;
+    }
+
+    for (const idx of targets) {
+      this.clients[idx]?.publish(topic, payload);
+    }
+  }
+
   public sendHello(data: NetHello, target?: string): void {
-    this.sendHelloFn?.(data, target);
+    this.publishReliable(this.topicToHost, { t: 'hello', f: this.selfId, to: target, d: data });
   }
   public sendLobby(data: NetLobby, target?: string): void {
-    this.sendLobbyFn?.(data, target);
+    this.publishReliable(this.topicToAll, { t: 'lobby', f: this.selfId, to: target, d: data });
   }
   public sendReady(data: NetReady, target?: string): void {
-    this.sendReadyFn?.(data, target);
+    this.publishReliable(this.topicToHost, { t: 'ready', f: this.selfId, to: target, d: data });
   }
   public sendStart(data: NetStartMatch, target?: string): void {
-    this.sendStartFn?.(data, target);
+    this.highFreqSeq = 1;
+    this.lastInputSeq.clear();
+    this.publishReliable(this.topicToAll, { t: 'start', f: this.selfId, to: target, d: data });
   }
   public sendInput(data: NetInput, target?: string): void {
-    this.sendInputFn?.(data, target);
+    this.publishHighFreq(this.topicToHost, { t: 'input', f: this.selfId, to: target, d: data });
   }
   public sendState(data: GameSnapshot, target?: string): void {
-    this.sendStateFn?.(data, target);
+    this.publishHighFreq(this.topicToAll, { t: 'state', f: this.selfId, to: target, d: data });
   }
   public sendEvent(data: GameEvent, target?: string): void {
-    this.sendEventFn?.(data, target);
+    this.publishReliable(this.topicToAll, { t: 'event', f: this.selfId, to: target, d: data });
   }
   public sendReject(data: NetReject, target: string): void {
-    this.sendRejectFn?.(data, target);
+    this.publishReliable(this.topicToAll, { t: 'reject', f: this.selfId, to: target, d: data });
   }
   public sendControl(data: NetControl, target?: string): void {
-    this.sendControlFn?.(data, target);
+    this.publishReliable(this.topicToAll, { t: 'ctrl', f: this.selfId, to: target, d: data });
   }
   public sendEmote(data: { emote: EmoteId }, target?: string): void {
-    this.sendEmoteFn?.(data, target);
+    this.publishReliable(this.topicToHost, { t: 'emote', f: this.selfId, to: target, d: data });
   }
 
   public async leave(): Promise<void> {
-    this.destroyed = true;
-    this.peers.clear();
-    const r = this.room;
-    this.room = null;
-    this.sendHelloFn = undefined;
-    this.sendLobbyFn = undefined;
-    this.sendReadyFn = undefined;
-    this.sendStartFn = undefined;
-    this.sendInputFn = undefined;
-    this.sendStateFn = undefined;
-    this.sendEventFn = undefined;
-    this.sendRejectFn = undefined;
-    this.sendControlFn = undefined;
-    this.sendEmoteFn = undefined;
-    if (r) {
+    if (!this.destroyed && this.clients.length > 0 && this.selfId) {
       try {
-        await r.leave();
+        this.publishReliable(this.isHost ? this.topicToAll : this.topicToHost, {
+          t: 'bye',
+          f: this.selfId,
+        });
       } catch {
-        // Ignore cleanup errors
+        // ignore
       }
+    }
+    this.destroyed = true;
+    if (this.hbTimer !== null) {
+      window.clearInterval(this.hbTimer);
+      this.hbTimer = null;
+    }
+    if (this.pageHideHandler) {
+      window.removeEventListener('pagehide', this.pageHideHandler);
+      this.pageHideHandler = null;
+    }
+    const oldClients = this.clients;
+    this.clients = [];
+    this.peersLastSeen.clear();
+    this.peerBrokerIdx.clear();
+    this.lastInputSeq.clear();
+    for (const c of oldClients) {
+      c.close();
     }
   }
 }
